@@ -1,0 +1,420 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Project banao
+        run: |
+          mkdir -p vb/app/src/main/java/com/volumeball vb/app/src/main/res/xml
+          cd vb
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "VolumeBall"
+          include ':app'
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.7.3' }
+          android {
+              namespace 'com.volumeball'
+              compileSdk 35
+              defaultConfig { applicationId 'com.volumeball'; minSdk 26; targetSdk 34; versionCode 1; versionName '1.0' }
+          }
+          EOF
+          cat > app/src/main/res/xml/admin.xml <<'EOF'
+          <device-admin xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-policies><force-lock/></uses-policies>
+          </device-admin>
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE"/>
+            <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+            <uses-permission android:name="android.permission.WRITE_SETTINGS"/>
+            <queries>
+              <package android:name="com.facebook.katana"/>
+              <package android:name="com.facebook.lite"/>
+              <package android:name="com.instagram.android"/>
+              <package android:name="com.instagram.lite"/>
+            </queries>
+            <application android:label="Volume Ball" android:icon="@android:drawable/ic_lock_silent_mode_off">
+              <activity android:name=".MainActivity" android:exported="true">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+              <service android:name=".BallService" android:foregroundServiceType="specialUse">
+                <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="floating control button"/>
+              </service>
+              <receiver android:name=".Admin" android:exported="true" android:permission="android.permission.BIND_DEVICE_ADMIN">
+                <meta-data android:name="android.app.device_admin" android:resource="@xml/admin"/>
+                <intent-filter><action android:name="android.app.action.DEVICE_ADMIN_ENABLED"/></intent-filter>
+              </receiver>
+            </application>
+          </manifest>
+          EOF
+          J=app/src/main/java/com/volumeball
+          cat > $J/Admin.java <<'EOF'
+          package com.volumeball;
+          public class Admin extends android.app.admin.DeviceAdminReceiver {}
+          EOF
+          cat > $J/MainActivity.java <<'EOF'
+          package com.volumeball;
+          import android.app.Activity;
+          import android.app.admin.DevicePolicyManager;
+          import android.content.*;
+          import android.net.Uri;
+          import android.os.*;
+          import android.provider.Settings;
+          import android.widget.*;
+
+          public class MainActivity extends Activity {
+              LinearLayout box;
+              protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  box = new LinearLayout(this);
+                  box.setOrientation(LinearLayout.VERTICAL);
+                  box.setPadding(48, 160, 48, 48);
+                  setContentView(box);
+                  if (Build.VERSION.SDK_INT >= 33)
+                      requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 1);
+                  add("1. Display over other apps (zaroori)", () -> open(Settings.ACTION_MANAGE_OVERLAY_PERMISSION));
+                  add("2. Brightness permission", () -> open(Settings.ACTION_MANAGE_WRITE_SETTINGS));
+                  add("3. Screen lock permission", () -> startActivity(
+                      new Intent(DevicePolicyManager.ACTION_ADD_DEVICE_ADMIN)
+                          .putExtra(DevicePolicyManager.EXTRA_DEVICE_ADMIN, new ComponentName(this, Admin.class))));
+                  add("Ball START", () -> {
+                      if (Settings.canDrawOverlays(this)) startForegroundService(new Intent(this, BallService.class));
+                      else Toast.makeText(this, "Pehle step 1 allow karein", Toast.LENGTH_SHORT).show();
+                  });
+                  add("Ball STOP", () -> stopService(new Intent(this, BallService.class)));
+              }
+              void open(String action) {
+                  startActivity(new Intent(action, Uri.parse("package:" + getPackageName())));
+              }
+              void add(String text, Runnable r) {
+                  Button x = new Button(this);
+                  x.setText(text);
+                  x.setOnClickListener(v -> r.run());
+                  box.addView(x);
+              }
+          }
+          EOF
+          cat > $J/BallService.java <<'EOF'
+          package com.volumeball;
+          import android.app.*;
+          import android.app.admin.DevicePolicyManager;
+          import android.content.*;
+          import android.graphics.*;
+          import android.graphics.drawable.GradientDrawable;
+          import android.hardware.camera2.*;
+          import android.media.AudioManager;
+          import android.net.Uri;
+          import android.os.*;
+          import android.provider.Settings;
+          import android.view.*;
+          import android.widget.*;
+
+          public class BallService extends Service {
+              static final int CYAN = 0xff22d3ee;
+              WindowManager wm;
+              AudioManager audio;
+              CameraManager cameras;
+              Handler h = new Handler(Looper.getMainLooper());
+              View ball, popup;
+              WindowManager.LayoutParams bp;
+              boolean isVolume, torch;
+              String cam;
+              Runnable hide = this::close, single;
+
+              CameraManager.TorchCallback torchState = new CameraManager.TorchCallback() {
+                  public void onTorchModeChanged(String id, boolean on) {
+                      if (cam == null) cam = id;
+                      if (id.equals(cam)) torch = on;
+                  }
+              };
+
+              public IBinder onBind(Intent i) { return null; }
+
+              int dp(int v) { return Math.round(v * getResources().getDisplayMetrics().density); }
+
+              public void onCreate() {
+                  super.onCreate();
+                  wm = (WindowManager) getSystemService(WINDOW_SERVICE);
+                  audio = (AudioManager) getSystemService(AUDIO_SERVICE);
+                  cameras = (CameraManager) getSystemService(CAMERA_SERVICE);
+                  cameras.registerTorchCallback(torchState, h);
+                  NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+                  nm.createNotificationChannel(new NotificationChannel("ball", "Volume Ball", NotificationManager.IMPORTANCE_LOW));
+                  startForeground(1, new Notification.Builder(this, "ball")
+                      .setSmallIcon(android.R.drawable.ic_lock_silent_mode_off)
+                      .setContentTitle("Volume Ball chal raha hai")
+                      .setContentIntent(PendingIntent.getActivity(this, 0,
+                          new Intent(this, MainActivity.class), PendingIntent.FLAG_IMMUTABLE))
+                      .build());
+              }
+
+              public int onStartCommand(Intent i, int flags, int id) {
+                  if (!Settings.canDrawOverlays(this)) { stopSelf(); return START_NOT_STICKY; }
+                  if (ball == null) addBall();
+                  return START_STICKY;
+              }
+
+              WindowManager.LayoutParams params(int w, int ht) {
+                  WindowManager.LayoutParams p = new WindowManager.LayoutParams(w, ht,
+                      WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT);
+                  p.gravity = Gravity.TOP | Gravity.LEFT;
+                  return p;
+              }
+
+              void addBall() {
+                  ball = new View(this) {
+                      Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+                      protected void onDraw(Canvas c) {
+                          float s = getWidth(), m = s / 2;
+                          long t = SystemClock.uptimeMillis();
+                          p.setStyle(Paint.Style.FILL);
+                          p.setShader(new RadialGradient(m, m, s * .36f,
+                              new int[]{Color.WHITE, CYAN, 0xaa0e7490}, new float[]{.1f, .5f, 1f}, Shader.TileMode.CLAMP));
+                          c.drawCircle(m, m, s * .33f, p);
+                          p.setShader(null);
+                          p.setColor(0xffcffafe);
+                          for (int k = 0; k < 10; k++) {
+                              double a = Math.toRadians(k * 36 - (t % 9000) / 25.0);
+                              c.drawCircle(m + (float) Math.cos(a) * s * .23f, m + (float) Math.sin(a) * s * .23f, s * .025f, p);
+                          }
+                          p.setStyle(Paint.Style.STROKE);
+                          p.setStrokeWidth(s * .045f);
+                          p.setStrokeCap(Paint.Cap.ROUND);
+                          p.setColor(CYAN);
+                          RectF r = new RectF(s * .05f, s * .05f, s * .95f, s * .95f);
+                          for (int k = 0; k < 4; k++)
+                              c.drawArc(r, (t % 5000) * .072f + k * 90, 62, false, p);
+                          postInvalidateDelayed(32);
+                      }
+                  };
+                  bp = params(dp(54), dp(54));
+                  bp.x = dp(8);
+                  bp.y = dp(300);
+                  ball.setOnTouchListener(new View.OnTouchListener() {
+                      float sx, sy;
+                      int ox, oy;
+                      boolean moved;
+                      public boolean onTouch(View v, MotionEvent e) {
+                          if (e.getAction() == MotionEvent.ACTION_DOWN) {
+                              sx = e.getRawX(); sy = e.getRawY(); ox = bp.x; oy = bp.y; moved = false;
+                          } else if (e.getAction() == MotionEvent.ACTION_MOVE) {
+                              float dx = e.getRawX() - sx, dy = e.getRawY() - sy;
+                              if (Math.hypot(dx, dy) > dp(8)) { moved = true; close(); }
+                              if (moved) {
+                                  bp.x = ox + (int) dx; bp.y = oy + (int) dy;
+                                  wm.updateViewLayout(ball, bp);
+                              }
+                          } else if (e.getAction() == MotionEvent.ACTION_UP) {
+                              if (moved) {
+                                  int sw = getResources().getDisplayMetrics().widthPixels;
+                                  bp.x = bp.x + dp(27) > sw / 2 ? sw - dp(62) : dp(8);
+                                  wm.updateViewLayout(ball, bp);
+                              } else if (single != null) {
+                                  h.removeCallbacks(single);
+                                  single = null;
+                                  showMenu();
+                              } else {
+                                  single = () -> {
+                                      single = null;
+                                      if (popup != null && isVolume) close(); else showVolume();
+                                  };
+                                  h.postDelayed(single, 280);
+                              }
+                          }
+                          return true;
+                      }
+                  });
+                  wm.addView(ball, bp);
+              }
+
+              GradientDrawable round(int color) {
+                  GradientDrawable d = new GradientDrawable();
+                  d.setColor(color);
+                  d.setCornerRadius(dp(22));
+                  return d;
+              }
+
+              LinearLayout panel() {
+                  LinearLayout l = new LinearLayout(this) {
+                      public boolean dispatchTouchEvent(MotionEvent e) {
+                          keep();
+                          return super.dispatchTouchEvent(e);
+                      }
+                  };
+                  l.setOrientation(LinearLayout.VERTICAL);
+                  l.setGravity(Gravity.CENTER_HORIZONTAL);
+                  l.setBackground(round(0xee2a1418));
+                  l.setPadding(dp(5), dp(7), dp(5), dp(7));
+                  return l;
+              }
+
+              TextView button(LinearLayout l, String text, int w, Runnable r) {
+                  TextView t = new TextView(this);
+                  t.setText(text);
+                  t.setTextColor(Color.WHITE);
+                  t.setTextSize(15);
+                  t.setGravity(Gravity.CENTER);
+                  t.setBackground(round(0x33ffffff));
+                  t.setOnClickListener(v -> r.run());
+                  LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(dp(w), dp(42));
+                  p.setMargins(0, dp(3), 0, dp(3));
+                  l.addView(t, p);
+                  return t;
+              }
+
+              void show(View v, boolean volume) {
+                  close();
+                  v.measure(0, 0);
+                  int w = v.getMeasuredWidth(), ht = v.getMeasuredHeight();
+                  WindowManager.LayoutParams p = params(w, ht);
+                  int sw = getResources().getDisplayMetrics().widthPixels;
+                  int sh = getResources().getDisplayMetrics().heightPixels;
+                  p.x = bp.x > sw / 2 ? bp.x - w - dp(10) : bp.x + dp(64);
+                  p.y = Math.max(0, Math.min(sh - ht - dp(40), bp.y + dp(27) - ht / 2));
+                  popup = v;
+                  isVolume = volume;
+                  wm.addView(v, p);
+                  v.setAlpha(0);
+                  v.setScaleX(.6f);
+                  v.setScaleY(.6f);
+                  v.animate().alpha(1).scaleX(1).scaleY(1).setDuration(220);
+                  keep();
+              }
+
+              void keep() {
+                  h.removeCallbacks(hide);
+                  h.postDelayed(hide, 3500);
+              }
+
+              void close() {
+                  h.removeCallbacks(hide);
+                  if (popup != null) wm.removeView(popup);
+                  popup = null;
+              }
+
+              void setVolume(int v) {
+                  int max = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
+                  audio.setStreamVolume(AudioManager.STREAM_MUSIC, Math.max(0, Math.min(max, v)), 0);
+              }
+
+              int volume() { return audio.getStreamVolume(AudioManager.STREAM_MUSIC); }
+
+              void showVolume() {
+                  LinearLayout l = panel();
+                  View bar = new View(this) {
+                      Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+                      float shown = -1;
+                      protected void onDraw(Canvas c) {
+                          float w = getWidth(), ht = getHeight();
+                          float goal = volume() / (float) audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
+                          shown = shown < 0 ? goal : shown + (goal - shown) * .25f;
+                          Path clip = new Path();
+                          clip.addRoundRect(0, 0, w, ht, w / 2, w / 2, Path.Direction.CW);
+                          c.clipPath(clip);
+                          c.drawColor(0x66000000);
+                          p.setColor(CYAN);
+                          c.drawRect(0, ht * (1 - shown), w, ht, p);
+                          if (Math.abs(goal - shown) > .005f) postInvalidateOnAnimation();
+                      }
+                      public boolean onTouchEvent(MotionEvent e) {
+                          int max = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
+                          setVolume(Math.round((1 - e.getY() / getHeight()) * max));
+                          invalidate();
+                          return true;
+                      }
+                  };
+                  button(l, "+", 42, () -> { setVolume(volume() + 1); bar.invalidate(); });
+                  l.addView(bar, new LinearLayout.LayoutParams(dp(42), dp(116)));
+                  button(l, "−", 42, () -> { setVolume(volume() - 1); bar.invalidate(); });
+                  show(l, true);
+              }
+
+              void showMenu() {
+                  LinearLayout l = panel();
+                  TextView[] f = new TextView[1];
+                  f[0] = button(l, torch ? "🔦 Flash on" : "🔦 Flash off", 150, () -> {
+                      try {
+                          boolean on = !torch;
+                          cameras.setTorchMode(cam, on);
+                          f[0].setText(on ? "🔦 Flash on" : "🔦 Flash off");
+                      } catch (Exception e) { toast("Flash nahi chala"); }
+                  });
+                  button(l, "🔒 Screen lock", 150, () -> {
+                      close();
+                      DevicePolicyManager d = (DevicePolicyManager) getSystemService(DEVICE_POLICY_SERVICE);
+                      if (d.isAdminActive(new ComponentName(this, Admin.class))) d.lockNow();
+                      else toast("App kholkar step 3 allow karein");
+                  });
+                  button(l, "👥 Facebook", 150, () ->
+                      launch("https://facebook.com", "com.facebook.katana", "com.facebook.lite"));
+                  button(l, "📷 Instagram", 150, () ->
+                      launch("https://instagram.com", "com.instagram.android", "com.instagram.lite"));
+                  TextView label = new TextView(this);
+                  label.setText("☀️ Brightness");
+                  label.setTextColor(Color.WHITE);
+                  l.addView(label);
+                  SeekBar s = new SeekBar(this);
+                  s.setMax(245);
+                  s.setProgress(Settings.System.getInt(getContentResolver(), Settings.System.SCREEN_BRIGHTNESS, 128) - 10);
+                  s.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+                      public void onProgressChanged(SeekBar b, int v, boolean user) {
+                          if (!user) return;
+                          keep();
+                          if (!Settings.System.canWrite(BallService.this)) { toast("App kholkar step 2 allow karein"); return; }
+                          Settings.System.putInt(getContentResolver(), Settings.System.SCREEN_BRIGHTNESS_MODE, 0);
+                          Settings.System.putInt(getContentResolver(), Settings.System.SCREEN_BRIGHTNESS, v + 10);
+                      }
+                      public void onStartTrackingTouch(SeekBar b) {}
+                      public void onStopTrackingTouch(SeekBar b) {}
+                  });
+                  l.addView(s, new LinearLayout.LayoutParams(dp(150), dp(36)));
+                  show(l, false);
+              }
+
+              void launch(String url, String... apps) {
+                  close();
+                  Intent i = null;
+                  for (String a : apps)
+                      if (i == null) i = getPackageManager().getLaunchIntentForPackage(a);
+                  if (i == null) i = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+                  startActivity(i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+              }
+
+              void toast(String s) { Toast.makeText(this, s, Toast.LENGTH_SHORT).show(); }
+
+              public void onDestroy() {
+                  close();
+                  if (single != null) h.removeCallbacks(single);
+                  if (ball != null) wm.removeView(ball);
+                  cameras.unregisterTorchCallback(torchState);
+                  super.onDestroy();
+              }
+          }
+          EOF
+      - name: APK build
+        run: gradle -p vb assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VolumeBall-APK
+          path: vb/app/build/outputs/apk/debug/app-debug.apk
